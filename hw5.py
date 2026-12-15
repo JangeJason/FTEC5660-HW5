@@ -64,43 +64,176 @@ def answer(llm: Any, instructions: str, item: dict) -> float | None:
     """Answer ONE question with the given instructions; return a number.
 
     ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
+    This version includes robust fallbacks and optional formula calculation.
     """
     reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
                 item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    data = parse_json(reply)
+    if "answer" in data:
+        val = to_float(data["answer"])
+        if val is not None:
+            return val
+    # Fallback: check if the model provided a formula
+    if "formula" in data:
+        c = calc(str(data["formula"]))
+        if c is not None:
+            return c
+    # Ultimate fallback: attempt direct float parsing from reply text
+    return to_float(reply)
+
+
+# ---------------- Helpers for improve() ---------------- #
+
+def classify_question(q: str) -> str:
+    """Classify the question into one of the 6 core financial question kinds."""
+    ql = q.lower()
+    if "share" in ql:
+        return "share"
+    if "by how much" in ql:
+        return "by how much"
+    if "growth" in ql:
+        return "growth"
+    if "change" in ql:
+        return "change"
+    if "average" in ql:
+        return "average"
+    if "ratio" in ql:
+        return "ratio"
+    return "other"
+
+
+def select_diverse_mistakes(wrong_rows: list[dict], max_per_type: int = 2) -> list[dict]:
+    """Select a diverse subset of mistakes covering different question kinds."""
+    from collections import defaultdict
+    by_cat = defaultdict(list)
+    for r in wrong_rows:
+        cat = classify_question(r["question"])
+        by_cat[cat].append(r)
+
+    selected = []
+    for cat in sorted(by_cat.keys()):
+        selected.extend(by_cat[cat][:max_per_type])
+    return selected
+
+
+def clean_instructions(text: str) -> str:
+    """Strip code blocks or markdown wrappers if the optimizer outputted them."""
+    text = text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
+OPTIMIZER_SYSTEM_PROMPT = (
+    "You are an expert prompt engineer and quantitative financial supervisor. "
+    "Your goal is to optimize system instructions for an LLM financial analyst answering questions from corporate annual reports.\n"
+    "Each research desk follows an unwritten 'house style' (specific conventions for formulas, percentage vs amount, sign conventions, ratio order, etc.).\n"
+    "You deduce this house style by comparing the analyst's mistakes with the desk's correct answers, then rewrite the analyst's instructions."
+)
+
+OPTIMIZER_USER_PROMPT_TEMPLATE = """The analyst currently operates under these instructions:
+\"\"\"
+{current_instructions}
+\"\"\"
+
+Here are representative mistakes the analyst made on questions from this desk:
+{mistakes_text}
+
+Task:
+1. For each mistake, deduce the desk's exact calculation rule by comparing the table data, the question, ANALYST ANSWERED, and CORRECT ANSWER.
+   - For 'change': does this desk expect absolute difference (Y2 - Y1) or percentage change ((Y2 - Y1) / Y1 * 100)?
+   - For 'growth': is it total percentage change ((Y2 - Y1) / Y1 * 100), CAGR, or annual average?
+   - For 'by how much ... increase/decrease': is it absolute dollar amount or percentage?
+   - For 'share': is it change in share in percentage points (Share2 - Share1) or percentage change?
+   - For 'ratio of A to B': is it A / B or B / A?
+   - Pay attention to signs (positive vs negative) and chronological order (from Year1 to Year2).
+2. Formulate clear, universal, step-by-step instructions for the analyst on how to compute each kind of question according to this desk's conventions.
+
+STRICT CONSTRAINTS:
+- Generalize rules for question types across ANY company. NEVER mention specific company names, numbers, or one-off facts.
+- DO NOT instruct the analyst to round numbers (NEVER say 'round to 1 or 2 decimals'). The evaluation requires precision within 0.5% or 0.01; premature rounding causes test failures.
+- Specify whether answers should be percentages (e.g. 12.5 means 12.5%) or absolute amounts.
+- Return ONLY the revised system instructions for the analyst. Do not include markdown fences, preamble, or conversational filler.
+"""
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
             max_rounds: int = MAX_ROUNDS) -> tuple[str, list[dict]]:
-    """Your self-improving loop. Return (best instructions, history).
+    """Your self-improving loop. Return (best instructions, history)."""
+    best_instructions = INITIAL_INSTRUCTIONS
+    print("Scoring initial instructions on check.json...")
+    best_check, _ = score(llm, best_instructions, check)
+    print(f"Initial check score: {best_check:.1f}%")
 
-    ``learn`` and ``check`` are lists of answered questions: each item has
-    "id", "report", "question" and "answer" (the desk's correct number).
+    history: list[dict] = [{
+        "round": 0,
+        "check_score": round(best_check, 2),
+        "kept": True,
+        "instructions": best_instructions
+    }]
 
-    Useful helpers (provided below):
-        score(llm, instructions, items)  -> (accuracy %, rows), one row per
-            question: "id", "question", "report", "model_answer",
-            "correct_answer", "correct" (1 or 0)
-        mistake_text(row)  -> one wrong row as text for the optimizer
-        ask(llm, system, user)  -> the model's reply as text
+    for r in range(1, max_rounds + 1):
+        print(f"\n--- Round {r}/{max_rounds} ---")
 
-    Suggested steps (Tutorial 11, Part 3):
-        1. score INITIAL_INSTRUCTIONS on learn and on check
-        2. show some mistakes to llm_creative (your optimizer prompt) and
-           ask for better instructions
-        3. score the new instructions on check; keep them only if better
-        4. repeat up to max_rounds times
+        # 1. Find mistakes on learn set using current best instructions
+        _, learn_rows = score(llm, best_instructions, learn)
+        wrong_rows = [row for row in learn_rows if row["correct"] == 0]
+        learn_acc = 100 * (len(learn_rows) - len(wrong_rows)) / len(learn_rows)
+        print(f"Current best on learn: {learn_acc:.1f}% ({len(wrong_rows)} mistakes)")
 
-    history: one dictionary per round, e.g.
-        {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
-    """
-    ### YOUR CODE HERE
-    history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+        if not wrong_rows:
+            print("Zero mistakes on learn! Stopping early.")
+            break
 
+        # 2. Select diverse mistakes across question categories
+        selected = select_diverse_mistakes(wrong_rows, max_per_type=2)
+        mistakes_text = "\n\n".join(mistake_text(m) for m in selected)
 
+        # 3. Ask optimizer LLM (llm_creative) to rewrite instructions
+        print("Optimizer (llm_creative) is analyzing mistakes and rewriting instructions...")
+        optimizer_prompt = OPTIMIZER_USER_PROMPT_TEMPLATE.format(
+            current_instructions=best_instructions,
+            mistakes_text=mistakes_text
+        )
+        new_instructions_raw = ask(llm_creative, OPTIMIZER_SYSTEM_PROMPT, optimizer_prompt)
+        new_instructions = clean_instructions(new_instructions_raw)
+
+        if not new_instructions:
+            print("Optimizer failed to generate new instructions; skipping round.")
+            continue
+
+        # 4. Score new instructions on check set
+        print("Scoring candidate instructions on check.json...")
+        new_check, _ = score(llm, new_instructions, check)
+        print(f"Candidate check score: {new_check:.1f}% (Current best: {best_check:.1f}%)")
+
+        # 5. Keep-if-better (Hill Climbing)
+        kept = new_check > best_check
+        if kept:
+            print(f"-> Improved! Keeping new instructions (+{new_check - best_check:.1f}%).")
+            best_instructions = new_instructions
+            best_check = new_check
+        else:
+            print(f"-> Did not improve. Discarding candidate.")
+
+        history.append({
+            "round": r,
+            "check_score": round(new_check, 2),
+            "kept": kept,
+            "instructions": new_instructions
+        })
+
+        # Early stopping if accuracy is high
+        if best_check >= 98.0:
+            print("Reached near-perfect check score! Stopping early.")
+            break
+
+    return best_instructions, history
 # Everything below is provided. No edits are needed.
 
 
